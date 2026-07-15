@@ -27,7 +27,18 @@
 <script type="text/babel" data-presets="react">
 const { useState, useRef, useEffect, useCallback } = React;
 
-/* ---------------- pitch detection (McLeod NSDF) ---------------- */
+/* ================= VOICE BENCH v2 =================
+   Changes from v1:
+   - Timbre metric is now the alpha ratio (energy <1 kHz vs 1-5 kHz, dB).
+     Higher = darker. Only trust it on the fixed passage.
+   - Calibration: continuity filter + octave guard, baseline is the
+     median of your last 3 calibrations.
+   - Practice sessions record audio (first 30 s). Compare tab does
+     blind A-B playback between your oldest and newest take.
+   - Export button in Log. Wake lock while the mic runs.
+   - Fry only counts after 4 consecutive frames.
+=================================================== */
+
 const MIN_HZ = 55, MAX_HZ = 400;
 
 function detectPitch(buf, sr) {
@@ -36,21 +47,17 @@ function detectPitch(buf, sr) {
   for (let i = 0; i < N; i++) sumsq += buf[i] * buf[i];
   const rms = Math.sqrt(sumsq / N);
   if (rms < 0.006) return { hz: -1, clarity: 0, rms };
-
   const minLag = Math.floor(sr / MAX_HZ);
   const maxLag = Math.min(Math.floor(sr / MIN_HZ), Math.floor(N / 2));
   const nsdf = new Float32Array(maxLag + 2);
-
   for (let lag = minLag; lag <= maxLag; lag++) {
     let acf = 0, div = 0;
     for (let j = 0; j < N - lag; j++) {
       const a = buf[j], b = buf[j + lag];
-      acf += a * b;
-      div += a * a + b * b;
+      acf += a * b; div += a * a + b * b;
     }
     nsdf[lag] = div > 0 ? (2 * acf) / div : 0;
   }
-
   let maxVal = 0;
   const peaks = [];
   for (let lag = minLag + 1; lag < maxLag; lag++) {
@@ -60,27 +67,27 @@ function detectPitch(buf, sr) {
     }
   }
   if (!peaks.length || maxVal < 0.5) return { hz: -1, clarity: maxVal, rms };
-
   const thresh = 0.88 * maxVal;
   const lag = peaks.find(l => nsdf[l] >= thresh);
   if (lag === undefined) return { hz: -1, clarity: maxVal, rms };
-
   const x1 = nsdf[lag - 1], x2 = nsdf[lag], x3 = nsdf[lag + 1];
   const a = (x1 + x3 - 2 * x2) / 2, b = (x3 - x1) / 2;
   const refined = a ? lag - b / (2 * a) : lag;
   return { hz: sr / refined, clarity: nsdf[lag], rms };
 }
 
-function spectralCentroid(freqData, sr, fftSize) {
+/* Alpha ratio: 10*log10( power 70-1000 Hz / power 1000-5000 Hz ). Higher = darker. */
+function alphaRatio(freqDb, sr, fftSize) {
   const binHz = sr / fftSize;
-  const maxBin = Math.min(freqData.length, Math.floor(5000 / binHz));
-  let num = 0, den = 0;
-  for (let i = 1; i < maxBin; i++) {
-    const mag = Math.pow(10, freqData[i] / 20);
-    num += mag * i * binHz;
-    den += mag;
+  let lo = 0, hi = 0;
+  const maxBin = Math.min(freqDb.length, Math.floor(5000 / binHz));
+  for (let i = Math.max(1, Math.floor(70 / binHz)); i < maxBin; i++) {
+    const p = Math.pow(10, freqDb[i] / 10);
+    if (i * binHz < 1000) lo += p; else hi += p;
   }
-  return den > 0 ? num / den : 0;
+  if (lo <= 0 || hi <= 0) return null;
+  const a = 10 * Math.log10(lo / hi);
+  return isFinite(a) ? a : null;
 }
 
 const NOTES = ["C","C\u266F","D","D\u266F","E","F","F\u266F","G","G\u266F","A","A\u266F","B"];
@@ -95,23 +102,25 @@ function pct(arr, p) {
   const s = [...arr].sort((x, y) => x - y);
   return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
 }
+const median = arr => pct(arr.filter(v => v != null && isFinite(v)), 50);
 
-/* ---------------- storage (localStorage — this page is yours) ---------------- */
-const KEY = "voicebench:state";
-const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } };
-const save = (o) => { try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (e) { console.error(e); } };
+/* ---------- storage ---------- */
+const KEY = "voicebench:state", RKEY = "voicebench:rec";
+const load = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
+const save = (k, o) => { try { localStorage.setItem(k, JSON.stringify(o)); return true; } catch (e) { console.error(e); return false; } };
 
-/* ---------------- mic ---------------- */
+/* ---------- mic ---------- */
 function useMic() {
   const [running, setRunning] = useState(false);
   const [err, setErr] = useState(null);
-  const ctxRef = useRef(null), streamRef = useRef(null), rafRef = useRef(null);
+  const ctxRef = useRef(null), streamRef = useRef(null), rafRef = useRef(null), lockRef = useRef(null);
   const subs = useRef(new Set());
 
   const stop = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
     if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
     if (ctxRef.current) ctxRef.current.close();
+    if (lockRef.current) { try { lockRef.current.release(); } catch (e) {} lockRef.current = null; }
     ctxRef.current = null; streamRef.current = null;
     setRunning(false);
   }, []);
@@ -120,7 +129,7 @@ function useMic() {
     try {
       setErr(null);
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setErr("This page is not running over HTTPS, so the browser hides the microphone. Host it on a secure URL.");
+        setErr("No secure microphone access. This page must be opened over HTTPS in Safari or Chrome.");
         return;
       }
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -132,13 +141,12 @@ function useMic() {
       ctxRef.current = ctx;
       const src = ctx.createMediaStreamSource(stream);
       const an = ctx.createAnalyser();
-      an.fftSize = 2048;
-      an.smoothingTimeConstant = 0;
+      an.fftSize = 2048; an.smoothingTimeConstant = 0;
       src.connect(an);
-
+      try { if (navigator.wakeLock) lockRef.current = await navigator.wakeLock.request("screen"); } catch (e) {}
       const time = new Float32Array(an.fftSize);
       const freq = new Float32Array(an.frequencyBinCount);
-      let last = 0;
+      let last = 0, fryRun = 0;
       const loop = (t) => {
         rafRef.current = requestAnimationFrame(loop);
         if (t - last < 45) return;
@@ -146,29 +154,45 @@ function useMic() {
         an.getFloatTimeDomainData(time);
         an.getFloatFrequencyData(freq);
         const r = detectPitch(time, ctx.sampleRate);
-        const frame = { ...r, centroid: spectralCentroid(freq, ctx.sampleRate, an.fftSize), t: performance.now() };
+        const rawFry = r.hz > 0 && (r.hz < 75 || r.clarity < 0.72);
+        fryRun = rawFry ? fryRun + 1 : 0;
+        const frame = {
+          ...r,
+          alpha: r.hz > 0 ? alphaRatio(freq, ctx.sampleRate, an.fftSize) : null,
+          fry: fryRun >= 4,               // persistence-gated
+          t: performance.now()
+        };
         subs.current.forEach(fn => fn(frame));
       };
       rafRef.current = requestAnimationFrame(loop);
       setRunning(true);
     } catch (e) {
       setErr(e.name === "NotAllowedError"
-        ? "Microphone blocked. Safari: aA button in the address bar \u2192 Website Settings \u2192 Microphone \u2192 Allow. Then start again."
+        ? "Microphone blocked. Safari: aA in the address bar \u2192 Website Settings \u2192 Microphone \u2192 Allow, then start again."
         : "Could not open the microphone: " + e.message);
     }
   }, []);
 
+  const getStream = useCallback(() => streamRef.current, []);
   const subscribe = useCallback((fn) => { subs.current.add(fn); return () => subs.current.delete(fn); }, []);
   useEffect(() => () => stop(), [stop]);
-  return { running, start, stop, err, subscribe };
+  return { running, start, stop, err, subscribe, getStream };
 }
 
-/* ---------------- trace ---------------- */
+/* ---------- recorder ---------- */
+function pickMime() {
+  if (!window.MediaRecorder) return null;
+  for (const m of ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"]) {
+    try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) {}
+  }
+  return "";
+}
+
+/* ---------- trace ---------- */
 function Trace({ subscribe, running, band, span = 12000 }) {
   const cvs = useRef(null), pts = useRef([]);
-
   useEffect(() => subscribe((f) => {
-    pts.current.push({ t: f.t, hz: f.hz, clarity: f.clarity });
+    pts.current.push({ t: f.t, hz: f.hz, fry: f.fry });
     const cut = f.t - span;
     while (pts.current.length && pts.current[0].t < cut) pts.current.shift();
   }), [subscribe, span]);
@@ -204,7 +228,7 @@ function Trace({ subscribe, running, band, span = 12000 }) {
         if (p.hz <= 0) return;
         const x = w - ((now - p.t) / span) * w;
         const yy = y(Math.max(60, Math.min(320, p.hz)), h);
-        g.fillStyle = (p.hz < 75 || p.clarity < 0.7) ? "#7B2D26" : "#C9A227";
+        g.fillStyle = p.fry ? "#7B2D26" : "#C9A227";
         g.fillRect(x, yy - 1.5, 3, 3);
       });
       if (!running) {
@@ -220,7 +244,7 @@ function Trace({ subscribe, running, band, span = 12000 }) {
   return <canvas ref={cvs} className="w-full h-44 rounded-sm" />;
 }
 
-/* ---------------- ui bits ---------------- */
+/* ---------- ui bits ---------- */
 const Eyebrow = ({ children }) => (
   <div className="mono text-[10px] tracking-[0.22em] uppercase text-neutral-500 mb-1">{children}</div>
 );
@@ -241,6 +265,7 @@ function Btn({ children, onClick, kind = "ghost", disabled }) {
     solid: "bg-amber-400 text-neutral-950 hover:bg-amber-300 font-medium",
     ghost: "border border-neutral-700 text-neutral-300 hover:border-neutral-500",
     danger: "border border-red-900 text-red-300",
+    steel: "border border-blue-900 text-blue-300",
   };
   return (
     <button disabled={disabled} onClick={onClick}
@@ -260,7 +285,7 @@ const DRILLS = [
   { id:"yawn", name:"Yawn\u2013sigh", secs:60,
     why:"Drops the larynx without you forcing it down. Forcing it down with tongue-root pressure is what wrecks voices.",
     how:"Start a real yawn, then sigh out on an open 'ahh' as it releases. Notice the size of the sound. That is your resonance target.",
-    watch:"Timbre drops. Pitch may barely move. That is the point." },
+    watch:"\u03B1 rises. Pitch may barely move. That is the point." },
   { id:"sirens", name:"Descending sirens on /m/", secs:90,
     why:"Finds your true floor without pressing into fry.",
     how:"Hum a smooth glide from mid range down to your lowest clean note. Stop the moment it rattles.",
@@ -268,27 +293,60 @@ const DRILLS = [
   { id:"hold", name:"Timbre hold", secs:120,
     why:"Trains the thing that actually makes a voice sound deep: darker resonance at the same pitch.",
     how:"Hold a hum at your target pitch. Keep the pitch fixed. Now make the sound darker and rounder \u2014 space in the back, jaw loose.",
-    watch:"Pitch flat, timbre number falling. Chasing pitch here is cheating." },
+    watch:"Pitch flat, \u03B1 rising. Chasing pitch here is cheating." },
   { id:"read", name:"Read in band", secs:180, passage:true,
     why:"Transfer. Nothing carries into speech until you do it in speech.",
     how:"Read the passage at conversational volume. Keep the trace inside the blue band. Do not slow down to game it.",
     watch:"Time in band. Below the band is not a win \u2014 it is fry." },
 ];
 
-/* ---------------- app ---------------- */
+/* ---------- baseline from calibrations ---------- */
+function computeBaseline(cals) {
+  if (!cals || !cals.length) return null;
+  const recent = cals.slice(-3);
+  return {
+    floor: Math.round(median(recent.map(c => c.floor))),
+    median: Math.round(median(recent.map(c => c.median))),
+    alpha: median(recent.map(c => c.alpha)),
+    n: recent.length,
+  };
+}
+
+/* ---------- app ---------- */
 function App() {
   const mic = useMic();
   const [tab, setTab] = useState("calibrate");
-  const [baseline, setBaseline] = useState(null);
-  const [sessions, setSessions] = useState([]);
-  const [live, setLive] = useState({ hz:-1, clarity:0, rms:0, centroid:0 });
+  const [state, setState] = useState({ calibrations: [], sessions: [], votes: [] });
+  const [recs, setRecs] = useState([]);
+  const [live, setLive] = useState({ hz:-1, clarity:0, rms:0, alpha:null, fry:false });
 
   useEffect(() => mic.subscribe(setLive), [mic.subscribe]);
-  useEffect(() => { const s = load(); setBaseline(s.baseline || null); setSessions(s.sessions || []); }, []);
 
-  const saveBaseline = (b) => { setBaseline(b); save({ baseline: b, sessions }); };
-  const saveSession = (s) => { const next = [...sessions, s].slice(-60); setSessions(next); save({ baseline, sessions: next }); };
+  useEffect(() => {
+    const s = load(KEY) || {};
+    // migrate v1: single baseline, sessions with centroid
+    const calibrations = s.calibrations || (s.baseline ? [{ floor: s.baseline.floor, median: s.baseline.median, alpha: null, date: s.baseline.date || new Date().toISOString() }] : []);
+    setState({ calibrations, sessions: s.sessions || [], votes: s.votes || [] });
+    setRecs(load(RKEY) || []);
+  }, []);
 
+  const update = (patch) => setState(prev => {
+    const next = { ...prev, ...patch };
+    save(KEY, next);
+    return next;
+  });
+
+  const addRecording = (rec) => setRecs(prev => {
+    let next = [...prev, rec];
+    // cap total stored audio ~3.2 MB of base64
+    let total = next.reduce((a, r) => a + r.b64.length, 0);
+    while (total > 3200000 && next.length > 1) { total -= next[0].b64.length; next = next.slice(1); }
+    if (!save(RKEY, next)) { next = next.slice(1); save(RKEY, next); }
+    return next;
+  });
+  const deleteRecording = (id) => setRecs(prev => { const next = prev.filter(r => r.id !== id); save(RKEY, next); return next; });
+
+  const baseline = computeBaseline(state.calibrations);
   const band = baseline ? [baseline.floor * Math.pow(2, 2/12), baseline.floor * Math.pow(2, 5/12)] : null;
 
   return (
@@ -296,9 +354,9 @@ function App() {
       <div className="max-w-3xl mx-auto px-4 py-6" style={{ paddingTop: "max(1.5rem, env(safe-area-inset-top))" }}>
         <div className="flex items-end justify-between border-b border-neutral-800 pb-4 mb-5 gap-3">
           <div>
-            <div className="mono text-[10px] tracking-[0.3em] text-amber-500/80 uppercase">Voice Bench</div>
+            <div className="mono text-[10px] tracking-[0.3em] text-amber-500/80 uppercase">Voice Bench \u00b7 v2</div>
             <h1 className="text-xl font-semibold text-neutral-100 mt-1">A timegrapher for your voice</h1>
-            <p className="text-xs text-neutral-500 mt-1">Measures pitch and timbre. Does not flatter you.</p>
+            <p className="text-xs text-neutral-500 mt-1">Measures pitch and resonance. Does not flatter you.</p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className={"h-2 w-2 rounded-full " + (mic.running ? "bg-amber-400" : "bg-neutral-700")} />
@@ -308,18 +366,23 @@ function App() {
 
         {mic.err ? <div className="mb-4 border border-red-900 bg-red-950/30 text-red-300 text-sm px-3 py-2 rounded-sm">{mic.err}</div> : null}
 
-        <div className="flex gap-1 mb-5 border-b border-neutral-800">
-          {[["calibrate","Calibrate"],["practice","Practice"],["drills","Drills"],["log","Log"]].map(([k,l]) => (
+        <div className="flex gap-1 mb-5 border-b border-neutral-800 overflow-x-auto">
+          {[["calibrate","Calibrate"],["practice","Practice"],["drills","Drills"],["compare","Compare"],["log","Log"]].map(([k,l]) => (
             <button key={k} onClick={() => setTab(k)}
-              className={"mono text-[11px] tracking-widest uppercase px-3 py-2 -mb-px border-b-2 " +
+              className={"mono text-[11px] tracking-widest uppercase px-3 py-2 -mb-px border-b-2 whitespace-nowrap " +
                 (tab === k ? "border-amber-400 text-amber-300" : "border-transparent text-neutral-500")}>{l}</button>
           ))}
         </div>
 
-        {tab === "calibrate" && <Calibrate mic={mic} live={live} baseline={baseline} onSave={saveBaseline} />}
-        {tab === "practice" && <Practice mic={mic} live={live} baseline={baseline} band={band} onSession={saveSession} />}
-        {tab === "drills" && <Drills mic={mic} live={live} band={band} baseline={baseline} onSession={saveSession} />}
-        {tab === "log" && <Log sessions={sessions} baseline={baseline} />}
+        {tab === "calibrate" && <Calibrate mic={mic} live={live} state={state} baseline={baseline}
+          onSave={(cal) => update({ calibrations: [...state.calibrations, cal].slice(-6) })} />}
+        {tab === "practice" && <Practice mic={mic} live={live} baseline={baseline} band={band}
+          onSession={(s) => update({ sessions: [...state.sessions, s].slice(-80) })} onRecording={addRecording} />}
+        {tab === "drills" && <Drills mic={mic} live={live} band={band} baseline={baseline}
+          onSession={(s) => update({ sessions: [...state.sessions, s].slice(-80) })} />}
+        {tab === "compare" && <Compare recs={recs} votes={state.votes}
+          onVote={(v) => update({ votes: [...state.votes, v] })} onDelete={deleteRecording} />}
+        {tab === "log" && <Log state={state} baseline={baseline} recs={recs} />}
       </div>
     </div>
   );
@@ -337,16 +400,22 @@ function Running({ left, title, children }) {
   );
 }
 
-function Calibrate({ mic, live, baseline, onSave }) {
+/* ---------- calibrate ---------- */
+function Calibrate({ mic, live, state, baseline, onSave }) {
   const [phase, setPhase] = useState("idle");
   const [left, setLeft] = useState(0);
-  const buf = useRef([]), cent = useRef([]), floorRef = useRef(0);
+  const buf = useRef([]), aBuf = useRef([]), lastHz = useRef(0), floorRef = useRef(0);
   const [result, setResult] = useState(null);
 
   useEffect(() => {
     if (phase !== "glide" && phase !== "speak") return;
     const un = mic.subscribe(f => {
-      if (f.hz > 0 && f.clarity > 0.82 && f.rms > 0.01) { buf.current.push(f.hz); cent.current.push(f.centroid); }
+      if (f.hz > 0 && f.clarity > 0.85 && f.rms > 0.01) {
+        // continuity filter: drop sudden halvings (octave errors)
+        const jump = lastHz.current > 0 && f.hz < lastHz.current * 0.58;
+        lastHz.current = f.hz;
+        if (!jump) { buf.current.push(f.hz); if (f.alpha != null) aBuf.current.push(f.alpha); }
+      }
     });
     const iv = setInterval(() => setLeft(s => s - 1), 1000);
     return () => { un(); clearInterval(iv); };
@@ -355,46 +424,52 @@ function Calibrate({ mic, live, baseline, onSave }) {
   useEffect(() => {
     if (left > 0 || (phase !== "glide" && phase !== "speak")) return;
     if (phase === "glide") {
-      floorRef.current = pct(buf.current, 5);
-      buf.current = []; cent.current = [];
+      let floor = pct(buf.current, 5);
+      const p20 = pct(buf.current, 20);
+      if (floor > 0 && p20 > 0 && floor < 0.62 * p20) floor = p20; // octave guard
+      floorRef.current = floor;
+      buf.current = []; aBuf.current = []; lastHz.current = 0;
       setPhase("speak"); setLeft(30);
     } else {
       const r = {
         floor: Math.round(floorRef.current || pct(buf.current, 10)),
         median: Math.round(pct(buf.current, 50)),
-        centroid: Math.round(pct(cent.current, 50)),
+        alpha: aBuf.current.length ? Math.round(median(aBuf.current) * 10) / 10 : null,
         date: new Date().toISOString(),
       };
       setResult(r); setPhase("done");
     }
   }, [left, phase]);
 
-  const begin = () => { buf.current = []; cent.current = []; setPhase("glide"); setLeft(25); };
+  const begin = () => { buf.current = []; aBuf.current = []; lastHz.current = 0; setPhase("glide"); setLeft(25); };
   const gap = result ? semis(result.median, result.floor) : 0;
+  const n = state.calibrations.length;
 
   return (
     <div className="space-y-4">
       <Trace subscribe={mic.subscribe} running={mic.running} band={null} />
       <div className="grid grid-cols-3 gap-2">
         <Readout label="Pitch" value={live.hz > 0 ? live.hz.toFixed(1) : "\u2014"} unit="Hz" sub={noteName(live.hz)} />
-        <Readout label="Timbre" value={live.centroid ? Math.round(live.centroid) : "\u2014"} unit="Hz" tone="steel" sub="centroid" />
-        <Readout label="Clarity" value={live.clarity ? live.clarity.toFixed(2) : "\u2014"} unit="" tone="plain"
-          sub={live.hz > 0 && live.hz < 75 ? "fry \u2014 back off" : "periodicity"} />
+        <Readout label="Resonance \u03B1" value={live.alpha != null ? live.alpha.toFixed(1) : "\u2014"} unit="dB" tone="steel" sub="higher = darker" />
+        <Readout label="Clarity" value={live.clarity ? live.clarity.toFixed(2) : "\u2014"} unit="" tone="plain" sub={live.fry ? "fry \u2014 back off" : "periodicity"} />
       </div>
 
       {phase === "idle" && (
         <div className="border border-neutral-800 rounded-sm p-4 space-y-3">
-          <Eyebrow>Two-part calibration \u00b7 55 seconds</Eyebrow>
-          <p className="text-sm text-neutral-300">First a glide to find your real floor. Then 30 seconds of reading to find where you actually live when you speak. Every number after this is measured against those two.</p>
-          <p className="text-xs text-neutral-500">Quiet room. Same mic, same distance, every time \u2014 distance changes the timbre reading.</p>
+          <Eyebrow>Calibration {Math.min(n + 1, 3)} of 3 \u00b7 55 seconds</Eyebrow>
+          <p className="text-sm text-neutral-300">
+            One calibration is a guess; the baseline is the <span className="text-amber-300">median of your last three</span>.
+            A glide finds your clean floor, then 30 seconds of reading finds where you live in real speech.
+          </p>
+          <p className="text-xs text-neutral-500">Same room, same mic distance, and \u2014 this matters \u2014 the <span className="text-neutral-300">same time of day</span>. Voices sit lower in the morning; a morning baseline against evening sessions shows phantom regression.</p>
           <Btn kind="solid" onClick={begin} disabled={!mic.running}>{mic.running ? "Begin calibration" : "Start the mic first"}</Btn>
-          {baseline ? <div className="mono text-xs text-neutral-500">Saved: floor {baseline.floor} Hz \u00b7 median {baseline.median} Hz \u00b7 timbre {baseline.centroid} Hz</div> : null}
+          {baseline ? <div className="mono text-xs text-neutral-500">Baseline ({baseline.n} of 3): floor {baseline.floor} Hz \u00b7 median {baseline.median} Hz{baseline.alpha != null ? " \u00b7 \u03B1 " + baseline.alpha.toFixed(1) + " dB" : ""}</div> : null}
         </div>
       )}
 
       {phase === "glide" && (
         <Running left={left} title="Glide down on a hum">
-          Hum <span className="text-amber-300">mmm</span> at a comfortable mid pitch, then slide down slowly to the lowest note you can hold <span className="text-amber-300">cleanly</span>. Repeat until the timer ends. Stop each glide the moment it rattles \u2014 that rattle is fry, and it does not count as range.
+          Hum <span className="text-amber-300">mmm</span> at a comfortable mid pitch, slide down slowly to the lowest note you can hold <span className="text-amber-300">cleanly</span>, repeat. Stop each glide the moment it rattles \u2014 the rattle is fry and does not count as range.
         </Running>
       )}
 
@@ -407,58 +482,99 @@ function Calibrate({ mic, live, baseline, onSave }) {
 
       {phase === "done" && result && (
         <div className="border border-amber-900/50 bg-amber-950/10 rounded-sm p-4 space-y-3">
-          <Eyebrow>Result</Eyebrow>
+          <Eyebrow>Result \u00b7 this run</Eyebrow>
           <div className="grid grid-cols-3 gap-2">
             <Readout label="Clean floor" value={result.floor} unit="Hz" sub={noteName(result.floor)} />
             <Readout label="Speaking median" value={result.median} unit="Hz" sub={noteName(result.median)} />
-            <Readout label="Timbre" value={result.centroid} unit="Hz" tone="steel" sub="baseline" />
+            <Readout label="Resonance \u03B1" value={result.alpha != null ? result.alpha.toFixed(1) : "\u2014"} unit="dB" tone="steel" sub="on the passage" />
           </div>
           <p className="text-sm text-neutral-300">
-            You speak <span className="mono text-amber-300">{gap.toFixed(1)}</span> semitones above your floor.
-            {gap > 5 ? " There is real room here \u2014 your habitual pitch sits well above your floor, which usually means tension or breath support, not anatomy."
-              : gap < 2 ? " You already speak near your floor. Lower means fry, not depth. Your gains are in timbre."
-              : " You are close to the efficient zone. Pitch gains from here are small; timbre gains are not."}
+            You spoke <span className="mono text-amber-300">{gap.toFixed(1)}</span> semitones above your floor this run.
+            {gap > 5 ? " Real room \u2014 habitual pitch well above the floor usually means tension or breath, not anatomy."
+              : gap < 2 ? " You already live near your floor. Lower is fry, not depth. Your gains are in \u03B1."
+              : " Close to the efficient zone. Pitch gains from here are small; \u03B1 gains are not."}
           </p>
-          <Btn kind="solid" onClick={() => onSave(result)}>Save as baseline</Btn>
+          <div className="flex gap-2">
+            <Btn kind="solid" onClick={() => { onSave(result); setPhase("idle"); setResult(null); }}>Save calibration</Btn>
+            <Btn onClick={() => { setPhase("idle"); setResult(null); }}>Discard (bad run)</Btn>
+          </div>
         </div>
       )}
     </div>
   );
 }
 
-function Practice({ mic, live, baseline, band, onSession }) {
+/* ---------- practice ---------- */
+function Practice({ mic, live, baseline, band, onSession, onRecording }) {
   const [rec, setRec] = useState(false);
-  const buf = useRef([]), cent = useRef([]), inBand = useRef({ hit:0, total:0 }), fry = useRef(0);
+  const [capture, setCapture] = useState(true);
+  const buf = useRef([]), aBuf = useRef([]), inBand = useRef({ hit:0, total:0 }), fry = useRef(0);
+  const mrRef = useRef(null), chunks = useRef([]), pendingAudio = useRef(null);
   const [, setTick] = useState(0);
 
   useEffect(() => {
     if (!rec) return;
     const un = mic.subscribe(f => {
       if (f.hz > 0 && f.clarity > 0.8 && f.rms > 0.01) {
-        buf.current.push(f.hz); cent.current.push(f.centroid);
+        buf.current.push(f.hz);
+        if (f.alpha != null) aBuf.current.push(f.alpha);
         inBand.current.total++;
         if (band && f.hz >= band[0] && f.hz <= band[1]) inBand.current.hit++;
-        if (f.hz < 75 || f.clarity < 0.72) fry.current++;
+        if (f.fry) fry.current++;
       }
     });
     const iv = setInterval(() => setTick(t => t + 1), 500);
     return () => { un(); clearInterval(iv); };
   }, [rec, band, mic.subscribe]);
 
-  if (!baseline) return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">Calibrate first. Without a floor number, a target band is just a guess.</div>;
+  if (!baseline)
+    return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">Calibrate first. Without a floor number, a target band is just a guess.</div>;
 
   const med = pct(buf.current, 50);
   const timeIn = inBand.current.total ? 100 * inBand.current.hit / inBand.current.total : 0;
   const fryPct = inBand.current.total ? 100 * fry.current / inBand.current.total : 0;
 
+  const begin = () => {
+    buf.current = []; aBuf.current = []; inBand.current = { hit:0, total:0 }; fry.current = 0;
+    pendingAudio.current = null;
+    if (capture && window.MediaRecorder && mic.getStream()) {
+      try {
+        const mime = pickMime();
+        const mr = new MediaRecorder(mic.getStream(), mime ? { mimeType: mime } : undefined);
+        chunks.current = [];
+        mr.ondataavailable = e => { if (e.data && e.data.size) chunks.current.push(e.data); };
+        mr.onstop = () => {
+          const blob = new Blob(chunks.current, { type: mr.mimeType || "audio/mp4" });
+          const r = new FileReader();
+          r.onload = () => { pendingAudio.current = { b64: r.result, mime: mr.mimeType || "audio/mp4" }; };
+          r.readAsDataURL(blob);
+        };
+        mr.start();
+        mrRef.current = mr;
+        setTimeout(() => { if (mr.state !== "inactive") mr.stop(); }, 30000); // 30s cap
+      } catch (e) { mrRef.current = null; }
+    }
+    setRec(true);
+  };
+
   const finish = () => {
     setRec(false);
-    if (buf.current.length > 40) {
-      onSession({ date:new Date().toISOString(), median:Math.round(pct(buf.current,50)),
-        centroid:Math.round(pct(cent.current,50)), timeIn:Math.round(timeIn), fry:Math.round(fryPct),
-        secs:Math.round(inBand.current.total * 0.045) });
-    }
-    buf.current = []; cent.current = []; inBand.current = { hit:0, total:0 }; fry.current = 0;
+    if (mrRef.current && mrRef.current.state !== "inactive") mrRef.current.stop();
+    const sess = buf.current.length > 40 ? {
+      date: new Date().toISOString(),
+      median: Math.round(pct(buf.current, 50)),
+      alpha: aBuf.current.length ? Math.round(median(aBuf.current) * 10) / 10 : null,
+      timeIn: Math.round(timeIn), fry: Math.round(fryPct),
+      secs: Math.round(inBand.current.total * 0.045),
+    } : null;
+    if (sess) onSession(sess);
+    // give FileReader a beat to finish, then store the audio
+    setTimeout(() => {
+      if (sess && pendingAudio.current) {
+        onRecording({ id: Date.now(), date: sess.date, ...pendingAudio.current, median: sess.median, alpha: sess.alpha });
+      }
+      mrRef.current = null;
+    }, 700);
   };
 
   return (
@@ -468,36 +584,45 @@ function Practice({ mic, live, baseline, band, onSession }) {
         <Readout label="Pitch now" value={live.hz > 0 ? live.hz.toFixed(0) : "\u2014"} unit="Hz" sub={noteName(live.hz)} />
         <Readout label="Session median" value={med ? med.toFixed(0) : "\u2014"} unit="Hz"
           sub={med ? ((semis(med, baseline.median) >= 0 ? "+" : "") + semis(med, baseline.median).toFixed(1) + " st vs baseline") : ""} />
-        <Readout label="Timbre" value={live.centroid ? Math.round(live.centroid) : "\u2014"} unit="Hz" tone="steel" sub={"baseline " + baseline.centroid} />
+        <Readout label="Resonance \u03B1" value={live.alpha != null ? live.alpha.toFixed(1) : "\u2014"} unit="dB" tone="steel"
+          sub={baseline.alpha != null ? "baseline " + baseline.alpha.toFixed(1) : "higher = darker"} />
         <Readout label="In band" value={inBand.current.total ? timeIn.toFixed(0) : "\u2014"} unit="%" tone="plain" sub={"fry " + fryPct.toFixed(0) + "%"} />
       </div>
+
       <div className="border border-neutral-800 rounded-sm p-4">
         <Eyebrow>Target band</Eyebrow>
         <p className="text-sm text-neutral-300">
           <span className="mono text-blue-300">{Math.round(band[0])}\u2013{Math.round(band[1])} Hz</span> \u2014 two to five semitones above your clean floor.
-          That is the efficient speaking zone: low, but with enough headroom that the folds stay in full vibration. Below it you get fry, which reads as tired, not authoritative.
+          Low, but with enough headroom that the folds stay in full vibration. Below it is fry, which reads as tired, not authoritative.
+          \u03B1 only means something on this fixed passage \u2014 vowels swing it wildly in free speech.
         </p>
-        <div className="mt-3">
-          {!rec ? <Btn kind="solid" onClick={() => setRec(true)} disabled={!mic.running}>Record a session</Btn>
+        <div className="mt-3 flex items-center gap-3 flex-wrap">
+          {!rec ? <Btn kind="solid" onClick={begin} disabled={!mic.running}>Record a session</Btn>
                 : <Btn kind="danger" onClick={finish}>Finish and save</Btn>}
+          <label className="text-xs text-neutral-400 flex items-center gap-2">
+            <input type="checkbox" checked={capture} onChange={e => setCapture(e.target.checked)} disabled={rec} />
+            keep audio (first 30 s) for blind A-B
+          </label>
         </div>
       </div>
+
       <div className="border border-neutral-800 rounded-sm p-4">
-        <Eyebrow>Read this</Eyebrow>
+        <Eyebrow>Read this \u2014 the same passage, every time</Eyebrow>
         <p className="text-sm text-neutral-300 leading-relaxed">{PASSAGE}</p>
       </div>
     </div>
   );
 }
 
+/* ---------- drills ---------- */
 function Drills({ mic, live, band, baseline, onSession }) {
   const [active, setActive] = useState(null);
   const [left, setLeft] = useState(0);
-  const buf = useRef([]), cent = useRef([]);
+  const buf = useRef([]), aBuf = useRef([]);
 
   useEffect(() => {
     if (!active) return;
-    const un = mic.subscribe(f => { if (f.hz > 0 && f.clarity > 0.8) { buf.current.push(f.hz); cent.current.push(f.centroid); } });
+    const un = mic.subscribe(f => { if (f.hz > 0 && f.clarity > 0.8) { buf.current.push(f.hz); if (f.alpha != null) aBuf.current.push(f.alpha); } });
     const iv = setInterval(() => setLeft(s => s - 1), 1000);
     return () => { un(); clearInterval(iv); };
   }, [active, mic.subscribe]);
@@ -506,9 +631,9 @@ function Drills({ mic, live, band, baseline, onSession }) {
     if (active && left <= 0) {
       if (buf.current.length > 30) {
         onSession({ date:new Date().toISOString(), drill:active.name, median:Math.round(pct(buf.current,50)),
-          centroid:Math.round(pct(cent.current,50)), secs:active.secs });
+          alpha: aBuf.current.length ? Math.round(median(aBuf.current) * 10) / 10 : null, secs:active.secs });
       }
-      buf.current = []; cent.current = []; setActive(null);
+      buf.current = []; aBuf.current = []; setActive(null);
     }
   }, [left, active]);
 
@@ -517,7 +642,8 @@ function Drills({ mic, live, band, baseline, onSession }) {
       <Trace subscribe={mic.subscribe} running={mic.running} band={active.id === "read" ? band : null} />
       <div className="grid grid-cols-3 gap-2">
         <Readout label="Pitch" value={live.hz > 0 ? live.hz.toFixed(0) : "\u2014"} unit="Hz" sub={noteName(live.hz)} />
-        <Readout label="Timbre" value={live.centroid ? Math.round(live.centroid) : "\u2014"} unit="Hz" tone="steel" sub={baseline ? "baseline " + baseline.centroid : ""} />
+        <Readout label="Resonance \u03B1" value={live.alpha != null ? live.alpha.toFixed(1) : "\u2014"} unit="dB" tone="steel"
+          sub={baseline && baseline.alpha != null ? "baseline " + baseline.alpha.toFixed(1) : "higher = darker"} />
         <Readout label="Remaining" value={Math.max(0, left)} unit="s" tone="plain" />
       </div>
       <div className="border border-amber-800/50 bg-neutral-900/60 rounded-sm p-4 space-y-2">
@@ -546,45 +672,157 @@ function Drills({ mic, live, band, baseline, onSession }) {
             </div>
             <p className="text-sm text-neutral-400 mt-1">{x.why}</p>
           </div>
-          <Btn disabled={!mic.running} onClick={() => { buf.current=[]; cent.current=[]; setActive(x); setLeft(x.secs); }}>Run</Btn>
+          <Btn disabled={!mic.running} onClick={() => { buf.current=[]; aBuf.current=[]; setActive(x); setLeft(x.secs); }}>Run</Btn>
         </div>
       ))}
     </div>
   );
 }
 
-function Log({ sessions, baseline }) {
-  if (!sessions.length) return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">Nothing recorded yet. The log is the only part of this that tells you whether any of it is working.</div>;
+/* ---------- compare (blind A-B) ---------- */
+function Compare({ recs, votes, onVote, onDelete }) {
+  const [pair, setPair] = useState(null);   // {a, b, reveal}
+  const audioRef = useRef(null);
+
+  const play = (r) => {
+    if (audioRef.current) { audioRef.current.pause(); }
+    const a = new Audio(r.b64);
+    audioRef.current = a;
+    a.play().catch(() => {});
+  };
+
+  const startBlind = () => {
+    const oldest = recs[0], newest = recs[recs.length - 1];
+    const flip = Math.random() < 0.5;
+    setPair({ a: flip ? newest : oldest, b: flip ? oldest : newest, reveal: false, voted: null });
+  };
+
+  const vote = (which) => {
+    if (!pair) return;
+    const chosen = which === "tie" ? null : pair[which];
+    const newest = recs[recs.length - 1];
+    onVote({
+      date: new Date().toISOString(),
+      pickedNewest: chosen ? chosen.id === newest.id : null,
+    });
+    setPair({ ...pair, reveal: true, voted: which });
+  };
+
+  if (!recs.length)
+    return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">No recordings yet. In Practice, record a session with "keep audio" checked. The meter tells you what changed; only your ears can tell you if it matters.</div>;
+
+  const newestWins = votes.filter(v => v.pickedNewest === true).length;
+  const decided = votes.filter(v => v.pickedNewest !== null).length;
+
+  return (
+    <div className="space-y-4">
+      <div className="border border-neutral-800 rounded-sm p-4 space-y-3">
+        <Eyebrow>Blind A-B \u00b7 oldest vs newest take</Eyebrow>
+        <p className="text-sm text-neutral-300">The whole point of the last three weeks is whether a listener hears a difference. Be the listener. Labels are shuffled; vote before you peek.</p>
+        {recs.length >= 2 ? (
+          !pair ? <Btn kind="solid" onClick={startBlind}>Start a blind comparison</Btn> : (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                {["a","b"].map(k => (
+                  <div key={k} className="border border-neutral-800 rounded-sm p-3 text-center space-y-2">
+                    <div className="mono text-lg text-amber-300">{k.toUpperCase()}</div>
+                    <Btn onClick={() => play(pair[k])}>Play {k.toUpperCase()}</Btn>
+                    {pair.reveal && <div className="text-[11px] text-neutral-500 mono">{new Date(pair[k].date).toLocaleDateString()} \u00b7 {pair[k].median} Hz{pair[k].alpha != null ? " \u00b7 \u03B1 " + pair[k].alpha.toFixed(1) : ""}</div>}
+                  </div>
+                ))}
+              </div>
+              {!pair.reveal ? (
+                <div className="flex gap-2 flex-wrap">
+                  <Btn kind="steel" onClick={() => vote("a")}>A sounds deeper</Btn>
+                  <Btn kind="steel" onClick={() => vote("b")}>B sounds deeper</Btn>
+                  <Btn onClick={() => vote("tie")}>Can't tell</Btn>
+                </div>
+              ) : (
+                <div className="text-sm text-neutral-300">
+                  {pair.voted === "tie" ? "No audible difference to you \u2014 that is data too."
+                    : (pair[pair.voted].id === recs[recs.length-1].id
+                        ? "You picked the newer take. That is the only scoreboard that matters."
+                        : "You picked the older take. The numbers may be moving; the sound is not yet. Adjust the drills, not the story.")}
+                  <div className="mt-2"><Btn onClick={() => setPair(null)}>Done</Btn></div>
+                </div>
+              )}
+            </div>
+          )
+        ) : <p className="text-xs text-neutral-500">Need at least two recordings \u2014 record another session first.</p>}
+        {decided > 0 && <div className="mono text-xs text-neutral-500">Blind votes for the newer take: {newestWins} of {decided}</div>}
+      </div>
+
+      <div className="border border-neutral-800 rounded-sm divide-y divide-neutral-800">
+        {[...recs].reverse().map(r => (
+          <div key={r.id} className="px-3 py-2 flex items-center justify-between text-sm gap-2">
+            <div>
+              <div className="text-neutral-300 mono text-xs">{new Date(r.date).toLocaleString()}</div>
+              <div className="text-[11px] text-neutral-500 mono">{r.median} Hz{r.alpha != null ? " \u00b7 \u03B1 " + r.alpha.toFixed(1) + " dB" : ""}</div>
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <Btn onClick={() => play(r)}>Play</Btn>
+              <Btn kind="danger" onClick={() => onDelete(r.id)}>Delete</Btn>
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="text-[11px] text-neutral-500">Storage is capped (~3 MB); oldest recordings roll off automatically. Add this page to your Home Screen \u2014 Safari deletes site data from sites you have not visited in 7 days, and that includes all of this.</p>
+    </div>
+  );
+}
+
+/* ---------- log ---------- */
+function Log({ state, baseline, recs }) {
+  const sessions = state.sessions;
+  if (!sessions.length)
+    return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">Nothing recorded yet. The log is the only part of this that tells you whether any of it is working.</div>;
 
   const first = sessions[0], last = sessions[sessions.length - 1];
   const W = 600, H = 140, P = 24;
   const vals = sessions.map(s => s.median);
-  const cs = sessions.map(s => s.centroid);
+  const alphas = sessions.map(s => s.alpha);
+  const aVals = alphas.filter(v => v != null);
   const lo = Math.min(...vals) - 8, hi = Math.max(...vals) + 8;
-  const clo = Math.min(...cs) - 40, chi = Math.max(...cs) + 40;
+  const alo = aVals.length ? Math.min(...aVals) - 2 : 0, ahi = aVals.length ? Math.max(...aVals) + 2 : 1;
   const x = i => P + (i / Math.max(1, sessions.length - 1)) * (W - 2 * P);
-  const y = (v, a, b) => H - P - ((v - a) / Math.max(1, b - a)) * (H - 2 * P);
-  const path = (arr, a, b) => arr.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v, a, b).toFixed(1)).join(" ");
+  const y = (v, a, b) => H - P - ((v - a) / Math.max(0.001, b - a)) * (H - 2 * P);
+  const goldPath = vals.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v, lo, hi).toFixed(1)).join(" ");
+  let bluePath = "", started = false;
+  alphas.forEach((v, i) => { if (v == null) return; bluePath += (started ? "L" : "M") + x(i).toFixed(1) + " " + y(v, alo, ahi).toFixed(1) + " "; started = true; });
+
+  const firstA = alphas.find(v => v != null), lastA = [...alphas].reverse().find(v => v != null);
+
+  const exportData = () => {
+    const payload = { exported: new Date().toISOString(), baseline, calibrations: state.calibrations, sessions, votes: state.votes, recordings: recs.length + " stored (audio not included in export)" };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "voice-bench-export.json";
+    document.body.appendChild(a); a.click(); a.remove();
+  };
 
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-2 gap-2">
         <Readout label="Pitch change" value={(semis(last.median, first.median) >= 0 ? "+" : "") + semis(last.median, first.median).toFixed(1)} unit="st" sub={first.median + " \u2192 " + last.median + " Hz"} />
-        <Readout label="Timbre change" value={(last.centroid - first.centroid >= 0 ? "+" : "") + (last.centroid - first.centroid)} unit="Hz" tone="steel" sub="lower = darker" />
+        <Readout label="\u03B1 change" value={firstA != null && lastA != null ? ((lastA - firstA >= 0 ? "+" : "") + (lastA - firstA).toFixed(1)) : "\u2014"} unit="dB" tone="steel" sub="higher = darker (passage only)" />
       </div>
+
       <div className="border border-neutral-800 rounded-sm p-3">
-        <Eyebrow>Gold: speaking median \u00b7 Blue: timbre</Eyebrow>
+        <Eyebrow>Gold: speaking median \u00b7 Blue: \u03B1</Eyebrow>
         <svg viewBox={"0 0 " + W + " " + H} className="w-full" style={{ background:"#101318" }}>
-          <path d={path(vals, lo, hi)} fill="none" stroke="#C9A227" strokeWidth="2" />
-          <path d={path(cs, clo, chi)} fill="none" stroke="#3E6FA8" strokeWidth="1.25" />
+          <path d={goldPath} fill="none" stroke="#C9A227" strokeWidth="2" />
+          {bluePath && <path d={bluePath} fill="none" stroke="#3E6FA8" strokeWidth="1.25" />}
           {vals.map((v, i) => <circle key={i} cx={x(i)} cy={y(v, lo, hi)} r="2" fill="#C9A227" />)}
           <text x="4" y="14" fill="#6B7280" fontSize="10" fontFamily="monospace">{Math.round(hi)} Hz</text>
           <text x="4" y={H - 4} fill="#6B7280" fontSize="10" fontFamily="monospace">{Math.round(lo)} Hz</text>
         </svg>
         <div className="text-[11px] text-neutral-500 mt-2">
-          {baseline ? "Baseline floor " + baseline.floor + " Hz. " : ""}Expect the gold line to move a couple of semitones at most, and to move within the first three weeks or not at all.
+          {baseline ? "Baseline floor " + baseline.floor + " Hz (" + baseline.n + " of 3 calibrations). " : ""}
+          Expect the gold line to move a couple of semitones at most, within the first three weeks or not at all. The blue line and the blind A-B votes are the real verdict.
         </div>
       </div>
+
       <div className="border border-neutral-800 rounded-sm divide-y divide-neutral-800">
         {[...sessions].reverse().slice(0, 12).map((s, i) => (
           <div key={i} className="px-3 py-2 flex items-center justify-between text-sm">
@@ -593,7 +831,7 @@ function Log({ sessions, baseline }) {
               <div className="mono text-[11px] text-neutral-500">{new Date(s.date).toLocaleString()}</div>
             </div>
             <div className="mono text-xs text-right">
-              <div className="text-amber-300">{s.median} Hz</div>
+              <div className="text-amber-300">{s.median} Hz{s.alpha != null ? <span className="text-blue-300"> \u00b7 \u03B1 {s.alpha.toFixed(1)}</span> : null}</div>
               <div className="text-neutral-500">
                 {s.timeIn != null ? s.timeIn + "% in band" : s.secs + "s"}
                 {s.fry != null && s.fry > 12 ? " \u00b7 fry " + s.fry + "%" : ""}
@@ -601,6 +839,11 @@ function Log({ sessions, baseline }) {
             </div>
           </div>
         ))}
+      </div>
+
+      <div className="flex items-center gap-3 flex-wrap">
+        <Btn onClick={exportData}>Export data (JSON)</Btn>
+        <span className="text-[11px] text-neutral-500">Do this weekly. Safari deletes site data after 7 days of no visits unless the app is on your Home Screen.</span>
       </div>
     </div>
   );
