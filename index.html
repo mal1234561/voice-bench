@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#0A0A0A" />
+<title>Voice Bench</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  html, body { background:#0A0A0A; }
+  body { font-family:'Archivo', system-ui, sans-serif; -webkit-text-size-adjust:100%; }
+  .mono { font-family:'IBM Plex Mono', ui-monospace, monospace; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; animation:none !important; } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useRef, useEffect, useCallback } = React;
+
+/* ---------------- pitch detection (McLeod NSDF) ---------------- */
+const MIN_HZ = 55, MAX_HZ = 400;
+
+function detectPitch(buf, sr) {
+  const N = buf.length;
+  let sumsq = 0;
+  for (let i = 0; i < N; i++) sumsq += buf[i] * buf[i];
+  const rms = Math.sqrt(sumsq / N);
+  if (rms < 0.006) return { hz: -1, clarity: 0, rms };
+
+  const minLag = Math.floor(sr / MAX_HZ);
+  const maxLag = Math.min(Math.floor(sr / MIN_HZ), Math.floor(N / 2));
+  const nsdf = new Float32Array(maxLag + 2);
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let acf = 0, div = 0;
+    for (let j = 0; j < N - lag; j++) {
+      const a = buf[j], b = buf[j + lag];
+      acf += a * b;
+      div += a * a + b * b;
+    }
+    nsdf[lag] = div > 0 ? (2 * acf) / div : 0;
+  }
+
+  let maxVal = 0;
+  const peaks = [];
+  for (let lag = minLag + 1; lag < maxLag; lag++) {
+    if (nsdf[lag] > nsdf[lag - 1] && nsdf[lag] >= nsdf[lag + 1] && nsdf[lag] > 0) {
+      peaks.push(lag);
+      if (nsdf[lag] > maxVal) maxVal = nsdf[lag];
+    }
+  }
+  if (!peaks.length || maxVal < 0.5) return { hz: -1, clarity: maxVal, rms };
+
+  const thresh = 0.88 * maxVal;
+  const lag = peaks.find(l => nsdf[l] >= thresh);
+  if (lag === undefined) return { hz: -1, clarity: maxVal, rms };
+
+  const x1 = nsdf[lag - 1], x2 = nsdf[lag], x3 = nsdf[lag + 1];
+  const a = (x1 + x3 - 2 * x2) / 2, b = (x3 - x1) / 2;
+  const refined = a ? lag - b / (2 * a) : lag;
+  return { hz: sr / refined, clarity: nsdf[lag], rms };
+}
+
+function spectralCentroid(freqData, sr, fftSize) {
+  const binHz = sr / fftSize;
+  const maxBin = Math.min(freqData.length, Math.floor(5000 / binHz));
+  let num = 0, den = 0;
+  for (let i = 1; i < maxBin; i++) {
+    const mag = Math.pow(10, freqData[i] / 20);
+    num += mag * i * binHz;
+    den += mag;
+  }
+  return den > 0 ? num / den : 0;
+}
+
+const NOTES = ["C","C\u266F","D","D\u266F","E","F","F\u266F","G","G\u266F","A","A\u266F","B"];
+function noteName(hz) {
+  if (!hz || hz <= 0) return "\u2014";
+  const n = Math.round(12 * Math.log2(hz / 440) + 69);
+  return NOTES[((n % 12) + 12) % 12] + (Math.floor(n / 12) - 1);
+}
+const semis = (a, b) => 12 * Math.log2(a / b);
+function pct(arr, p) {
+  if (!arr.length) return 0;
+  const s = [...arr].sort((x, y) => x - y);
+  return s[Math.min(s.length - 1, Math.floor((p / 100) * s.length))];
+}
+
+/* ---------------- storage (localStorage — this page is yours) ---------------- */
+const KEY = "voicebench:state";
+const load = () => { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } };
+const save = (o) => { try { localStorage.setItem(KEY, JSON.stringify(o)); } catch (e) { console.error(e); } };
+
+/* ---------------- mic ---------------- */
+function useMic() {
+  const [running, setRunning] = useState(false);
+  const [err, setErr] = useState(null);
+  const ctxRef = useRef(null), streamRef = useRef(null), rafRef = useRef(null);
+  const subs = useRef(new Set());
+
+  const stop = useCallback(() => {
+    cancelAnimationFrame(rafRef.current);
+    if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
+    if (ctxRef.current) ctxRef.current.close();
+    ctxRef.current = null; streamRef.current = null;
+    setRunning(false);
+  }, []);
+
+  const start = useCallback(async () => {
+    try {
+      setErr(null);
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setErr("This page is not running over HTTPS, so the browser hides the microphone. Host it on a secure URL.");
+        return;
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+      streamRef.current = stream;
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      await ctx.resume();
+      ctxRef.current = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const an = ctx.createAnalyser();
+      an.fftSize = 2048;
+      an.smoothingTimeConstant = 0;
+      src.connect(an);
+
+      const time = new Float32Array(an.fftSize);
+      const freq = new Float32Array(an.frequencyBinCount);
+      let last = 0;
+      const loop = (t) => {
+        rafRef.current = requestAnimationFrame(loop);
+        if (t - last < 45) return;
+        last = t;
+        an.getFloatTimeDomainData(time);
+        an.getFloatFrequencyData(freq);
+        const r = detectPitch(time, ctx.sampleRate);
+        const frame = { ...r, centroid: spectralCentroid(freq, ctx.sampleRate, an.fftSize), t: performance.now() };
+        subs.current.forEach(fn => fn(frame));
+      };
+      rafRef.current = requestAnimationFrame(loop);
+      setRunning(true);
+    } catch (e) {
+      setErr(e.name === "NotAllowedError"
+        ? "Microphone blocked. Safari: aA button in the address bar \u2192 Website Settings \u2192 Microphone \u2192 Allow. Then start again."
+        : "Could not open the microphone: " + e.message);
+    }
+  }, []);
+
+  const subscribe = useCallback((fn) => { subs.current.add(fn); return () => subs.current.delete(fn); }, []);
+  useEffect(() => () => stop(), [stop]);
+  return { running, start, stop, err, subscribe };
+}
+
+/* ---------------- trace ---------------- */
+function Trace({ subscribe, running, band, span = 12000 }) {
+  const cvs = useRef(null), pts = useRef([]);
+
+  useEffect(() => subscribe((f) => {
+    pts.current.push({ t: f.t, hz: f.hz, clarity: f.clarity });
+    const cut = f.t - span;
+    while (pts.current.length && pts.current[0].t < cut) pts.current.shift();
+  }), [subscribe, span]);
+
+  useEffect(() => {
+    let raf;
+    const lo = Math.log2(60), hi = Math.log2(320);
+    const y = (hz, h) => h - ((Math.log2(hz) - lo) / (hi - lo)) * h;
+    const draw = () => {
+      raf = requestAnimationFrame(draw);
+      const c = cvs.current; if (!c) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = c.clientWidth, h = c.clientHeight;
+      if (c.width !== Math.round(w * dpr)) { c.width = w * dpr; c.height = h * dpr; }
+      const g = c.getContext("2d");
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.fillStyle = "#101318"; g.fillRect(0, 0, w, h);
+      g.strokeStyle = "#1E242C"; g.lineWidth = 1;
+      g.font = "10px 'IBM Plex Mono', monospace";
+      [80, 100, 120, 150, 200, 250, 300].forEach(f => {
+        const yy = y(f, h);
+        g.beginPath(); g.moveTo(0, yy); g.lineTo(w, yy); g.stroke();
+        g.fillStyle = "#4B5563"; g.fillText(String(f), 4, yy - 3);
+      });
+      if (band) {
+        const y1 = y(band[1], h), y2 = y(band[0], h);
+        g.fillStyle = "rgba(62,111,168,0.16)"; g.fillRect(0, y1, w, y2 - y1);
+        g.strokeStyle = "rgba(62,111,168,0.55)";
+        g.beginPath(); g.moveTo(0, y1); g.lineTo(w, y1); g.moveTo(0, y2); g.lineTo(w, y2); g.stroke();
+      }
+      const now = performance.now();
+      pts.current.forEach(p => {
+        if (p.hz <= 0) return;
+        const x = w - ((now - p.t) / span) * w;
+        const yy = y(Math.max(60, Math.min(320, p.hz)), h);
+        g.fillStyle = (p.hz < 75 || p.clarity < 0.7) ? "#7B2D26" : "#C9A227";
+        g.fillRect(x, yy - 1.5, 3, 3);
+      });
+      if (!running) {
+        g.fillStyle = "#6B7280"; g.font = "12px 'IBM Plex Mono', monospace";
+        g.fillText("SENSOR IDLE", 12, 20);
+      }
+      g.strokeStyle = "#232A33"; g.strokeRect(0.5, 0.5, w - 1, h - 1);
+    };
+    draw();
+    return () => cancelAnimationFrame(raf);
+  }, [band, running, span]);
+
+  return <canvas ref={cvs} className="w-full h-44 rounded-sm" />;
+}
+
+/* ---------------- ui bits ---------------- */
+const Eyebrow = ({ children }) => (
+  <div className="mono text-[10px] tracking-[0.22em] uppercase text-neutral-500 mb-1">{children}</div>
+);
+
+function Readout({ label, value, unit, sub, tone = "brass" }) {
+  const c = tone === "brass" ? "text-amber-300" : tone === "steel" ? "text-blue-300" : "text-neutral-200";
+  return (
+    <div className="border border-neutral-800 bg-neutral-900/60 px-3 py-2 rounded-sm">
+      <Eyebrow>{label}</Eyebrow>
+      <div className={"mono text-2xl leading-none " + c}>{value}<span className="text-xs text-neutral-500 ml-1">{unit}</span></div>
+      {sub ? <div className="text-[11px] text-neutral-500 mt-1">{sub}</div> : null}
+    </div>
+  );
+}
+
+function Btn({ children, onClick, kind = "ghost", disabled }) {
+  const kinds = {
+    solid: "bg-amber-400 text-neutral-950 hover:bg-amber-300 font-medium",
+    ghost: "border border-neutral-700 text-neutral-300 hover:border-neutral-500",
+    danger: "border border-red-900 text-red-300",
+  };
+  return (
+    <button disabled={disabled} onClick={onClick}
+      className={"px-4 py-2 text-sm rounded-sm disabled:opacity-40 focus:outline-none focus:ring-2 focus:ring-amber-400/60 " + kinds[kind]}>
+      {children}
+    </button>
+  );
+}
+
+const PASSAGE = "Set the movement on the bench and let it settle before you touch anything. The mainspring holds more force than the hands ever show, and the balance will tell you the truth about the last person who worked on it. Work slowly. Light the dial from the side, not the front, so the shadows do the reading for you. When a part refuses to seat, the answer is almost never more pressure \u2014 it is that something behind it is already wrong.";
+
+const DRILLS = [
+  { id:"straw", name:"Straw phonation", secs:120,
+    why:"Unloads the folds and stops pressed phonation. Highest yield thing on this list, and not glamorous.",
+    how:"Hum through a narrow straw, lips sealed around it. Easy volume. Gentle glides up and down. If your throat is working hard, you are doing it wrong.",
+    watch:"Nothing. Just do it." },
+  { id:"yawn", name:"Yawn\u2013sigh", secs:60,
+    why:"Drops the larynx without you forcing it down. Forcing it down with tongue-root pressure is what wrecks voices.",
+    how:"Start a real yawn, then sigh out on an open 'ahh' as it releases. Notice the size of the sound. That is your resonance target.",
+    watch:"Timbre drops. Pitch may barely move. That is the point." },
+  { id:"sirens", name:"Descending sirens on /m/", secs:90,
+    why:"Finds your true floor without pressing into fry.",
+    how:"Hum a smooth glide from mid range down to your lowest clean note. Stop the moment it rattles.",
+    watch:"Red dots = fry. Back off two semitones and stay clean." },
+  { id:"hold", name:"Timbre hold", secs:120,
+    why:"Trains the thing that actually makes a voice sound deep: darker resonance at the same pitch.",
+    how:"Hold a hum at your target pitch. Keep the pitch fixed. Now make the sound darker and rounder \u2014 space in the back, jaw loose.",
+    watch:"Pitch flat, timbre number falling. Chasing pitch here is cheating." },
+  { id:"read", name:"Read in band", secs:180, passage:true,
+    why:"Transfer. Nothing carries into speech until you do it in speech.",
+    how:"Read the passage at conversational volume. Keep the trace inside the blue band. Do not slow down to game it.",
+    watch:"Time in band. Below the band is not a win \u2014 it is fry." },
+];
+
+/* ---------------- app ---------------- */
+function App() {
+  const mic = useMic();
+  const [tab, setTab] = useState("calibrate");
+  const [baseline, setBaseline] = useState(null);
+  const [sessions, setSessions] = useState([]);
+  const [live, setLive] = useState({ hz:-1, clarity:0, rms:0, centroid:0 });
+
+  useEffect(() => mic.subscribe(setLive), [mic.subscribe]);
+  useEffect(() => { const s = load(); setBaseline(s.baseline || null); setSessions(s.sessions || []); }, []);
+
+  const saveBaseline = (b) => { setBaseline(b); save({ baseline: b, sessions }); };
+  const saveSession = (s) => { const next = [...sessions, s].slice(-60); setSessions(next); save({ baseline, sessions: next }); };
+
+  const band = baseline ? [baseline.floor * Math.pow(2, 2/12), baseline.floor * Math.pow(2, 5/12)] : null;
+
+  return (
+    <div className="min-h-screen text-neutral-200">
+      <div className="max-w-3xl mx-auto px-4 py-6" style={{ paddingTop: "max(1.5rem, env(safe-area-inset-top))" }}>
+        <div className="flex items-end justify-between border-b border-neutral-800 pb-4 mb-5 gap-3">
+          <div>
+            <div className="mono text-[10px] tracking-[0.3em] text-amber-500/80 uppercase">Voice Bench</div>
+            <h1 className="text-xl font-semibold text-neutral-100 mt-1">A timegrapher for your voice</h1>
+            <p className="text-xs text-neutral-500 mt-1">Measures pitch and timbre. Does not flatter you.</p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <span className={"h-2 w-2 rounded-full " + (mic.running ? "bg-amber-400" : "bg-neutral-700")} />
+            {mic.running ? <Btn kind="danger" onClick={mic.stop}>Stop</Btn> : <Btn kind="solid" onClick={mic.start}>Start mic</Btn>}
+          </div>
+        </div>
+
+        {mic.err ? <div className="mb-4 border border-red-900 bg-red-950/30 text-red-300 text-sm px-3 py-2 rounded-sm">{mic.err}</div> : null}
+
+        <div className="flex gap-1 mb-5 border-b border-neutral-800">
+          {[["calibrate","Calibrate"],["practice","Practice"],["drills","Drills"],["log","Log"]].map(([k,l]) => (
+            <button key={k} onClick={() => setTab(k)}
+              className={"mono text-[11px] tracking-widest uppercase px-3 py-2 -mb-px border-b-2 " +
+                (tab === k ? "border-amber-400 text-amber-300" : "border-transparent text-neutral-500")}>{l}</button>
+          ))}
+        </div>
+
+        {tab === "calibrate" && <Calibrate mic={mic} live={live} baseline={baseline} onSave={saveBaseline} />}
+        {tab === "practice" && <Practice mic={mic} live={live} baseline={baseline} band={band} onSession={saveSession} />}
+        {tab === "drills" && <Drills mic={mic} live={live} band={band} baseline={baseline} onSession={saveSession} />}
+        {tab === "log" && <Log sessions={sessions} baseline={baseline} />}
+      </div>
+    </div>
+  );
+}
+
+function Running({ left, title, children }) {
+  return (
+    <div className="border border-amber-800/50 bg-neutral-900/60 rounded-sm p-4">
+      <div className="flex items-baseline justify-between mb-2">
+        <div className="mono text-[10px] tracking-[0.22em] uppercase text-amber-400">{title}</div>
+        <div className="mono text-2xl text-amber-300">{Math.max(0, left)}s</div>
+      </div>
+      <div className="text-sm text-neutral-300 leading-relaxed">{children}</div>
+    </div>
+  );
+}
+
+function Calibrate({ mic, live, baseline, onSave }) {
+  const [phase, setPhase] = useState("idle");
+  const [left, setLeft] = useState(0);
+  const buf = useRef([]), cent = useRef([]), floorRef = useRef(0);
+  const [result, setResult] = useState(null);
+
+  useEffect(() => {
+    if (phase !== "glide" && phase !== "speak") return;
+    const un = mic.subscribe(f => {
+      if (f.hz > 0 && f.clarity > 0.82 && f.rms > 0.01) { buf.current.push(f.hz); cent.current.push(f.centroid); }
+    });
+    const iv = setInterval(() => setLeft(s => s - 1), 1000);
+    return () => { un(); clearInterval(iv); };
+  }, [phase, mic.subscribe]);
+
+  useEffect(() => {
+    if (left > 0 || (phase !== "glide" && phase !== "speak")) return;
+    if (phase === "glide") {
+      floorRef.current = pct(buf.current, 5);
+      buf.current = []; cent.current = [];
+      setPhase("speak"); setLeft(30);
+    } else {
+      const r = {
+        floor: Math.round(floorRef.current || pct(buf.current, 10)),
+        median: Math.round(pct(buf.current, 50)),
+        centroid: Math.round(pct(cent.current, 50)),
+        date: new Date().toISOString(),
+      };
+      setResult(r); setPhase("done");
+    }
+  }, [left, phase]);
+
+  const begin = () => { buf.current = []; cent.current = []; setPhase("glide"); setLeft(25); };
+  const gap = result ? semis(result.median, result.floor) : 0;
+
+  return (
+    <div className="space-y-4">
+      <Trace subscribe={mic.subscribe} running={mic.running} band={null} />
+      <div className="grid grid-cols-3 gap-2">
+        <Readout label="Pitch" value={live.hz > 0 ? live.hz.toFixed(1) : "\u2014"} unit="Hz" sub={noteName(live.hz)} />
+        <Readout label="Timbre" value={live.centroid ? Math.round(live.centroid) : "\u2014"} unit="Hz" tone="steel" sub="centroid" />
+        <Readout label="Clarity" value={live.clarity ? live.clarity.toFixed(2) : "\u2014"} unit="" tone="plain"
+          sub={live.hz > 0 && live.hz < 75 ? "fry \u2014 back off" : "periodicity"} />
+      </div>
+
+      {phase === "idle" && (
+        <div className="border border-neutral-800 rounded-sm p-4 space-y-3">
+          <Eyebrow>Two-part calibration \u00b7 55 seconds</Eyebrow>
+          <p className="text-sm text-neutral-300">First a glide to find your real floor. Then 30 seconds of reading to find where you actually live when you speak. Every number after this is measured against those two.</p>
+          <p className="text-xs text-neutral-500">Quiet room. Same mic, same distance, every time \u2014 distance changes the timbre reading.</p>
+          <Btn kind="solid" onClick={begin} disabled={!mic.running}>{mic.running ? "Begin calibration" : "Start the mic first"}</Btn>
+          {baseline ? <div className="mono text-xs text-neutral-500">Saved: floor {baseline.floor} Hz \u00b7 median {baseline.median} Hz \u00b7 timbre {baseline.centroid} Hz</div> : null}
+        </div>
+      )}
+
+      {phase === "glide" && (
+        <Running left={left} title="Glide down on a hum">
+          Hum <span className="text-amber-300">mmm</span> at a comfortable mid pitch, then slide down slowly to the lowest note you can hold <span className="text-amber-300">cleanly</span>. Repeat until the timer ends. Stop each glide the moment it rattles \u2014 that rattle is fry, and it does not count as range.
+        </Running>
+      )}
+
+      {phase === "speak" && (
+        <Running left={left} title="Read at normal volume">
+          <div className="text-sm text-neutral-300 leading-relaxed">{PASSAGE}</div>
+          <div className="text-xs text-neutral-500 mt-2">Do not perform. Read the way you would talk to a colleague.</div>
+        </Running>
+      )}
+
+      {phase === "done" && result && (
+        <div className="border border-amber-900/50 bg-amber-950/10 rounded-sm p-4 space-y-3">
+          <Eyebrow>Result</Eyebrow>
+          <div className="grid grid-cols-3 gap-2">
+            <Readout label="Clean floor" value={result.floor} unit="Hz" sub={noteName(result.floor)} />
+            <Readout label="Speaking median" value={result.median} unit="Hz" sub={noteName(result.median)} />
+            <Readout label="Timbre" value={result.centroid} unit="Hz" tone="steel" sub="baseline" />
+          </div>
+          <p className="text-sm text-neutral-300">
+            You speak <span className="mono text-amber-300">{gap.toFixed(1)}</span> semitones above your floor.
+            {gap > 5 ? " There is real room here \u2014 your habitual pitch sits well above your floor, which usually means tension or breath support, not anatomy."
+              : gap < 2 ? " You already speak near your floor. Lower means fry, not depth. Your gains are in timbre."
+              : " You are close to the efficient zone. Pitch gains from here are small; timbre gains are not."}
+          </p>
+          <Btn kind="solid" onClick={() => onSave(result)}>Save as baseline</Btn>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Practice({ mic, live, baseline, band, onSession }) {
+  const [rec, setRec] = useState(false);
+  const buf = useRef([]), cent = useRef([]), inBand = useRef({ hit:0, total:0 }), fry = useRef(0);
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!rec) return;
+    const un = mic.subscribe(f => {
+      if (f.hz > 0 && f.clarity > 0.8 && f.rms > 0.01) {
+        buf.current.push(f.hz); cent.current.push(f.centroid);
+        inBand.current.total++;
+        if (band && f.hz >= band[0] && f.hz <= band[1]) inBand.current.hit++;
+        if (f.hz < 75 || f.clarity < 0.72) fry.current++;
+      }
+    });
+    const iv = setInterval(() => setTick(t => t + 1), 500);
+    return () => { un(); clearInterval(iv); };
+  }, [rec, band, mic.subscribe]);
+
+  if (!baseline) return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">Calibrate first. Without a floor number, a target band is just a guess.</div>;
+
+  const med = pct(buf.current, 50);
+  const timeIn = inBand.current.total ? 100 * inBand.current.hit / inBand.current.total : 0;
+  const fryPct = inBand.current.total ? 100 * fry.current / inBand.current.total : 0;
+
+  const finish = () => {
+    setRec(false);
+    if (buf.current.length > 40) {
+      onSession({ date:new Date().toISOString(), median:Math.round(pct(buf.current,50)),
+        centroid:Math.round(pct(cent.current,50)), timeIn:Math.round(timeIn), fry:Math.round(fryPct),
+        secs:Math.round(inBand.current.total * 0.045) });
+    }
+    buf.current = []; cent.current = []; inBand.current = { hit:0, total:0 }; fry.current = 0;
+  };
+
+  return (
+    <div className="space-y-4">
+      <Trace subscribe={mic.subscribe} running={mic.running} band={band} />
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <Readout label="Pitch now" value={live.hz > 0 ? live.hz.toFixed(0) : "\u2014"} unit="Hz" sub={noteName(live.hz)} />
+        <Readout label="Session median" value={med ? med.toFixed(0) : "\u2014"} unit="Hz"
+          sub={med ? ((semis(med, baseline.median) >= 0 ? "+" : "") + semis(med, baseline.median).toFixed(1) + " st vs baseline") : ""} />
+        <Readout label="Timbre" value={live.centroid ? Math.round(live.centroid) : "\u2014"} unit="Hz" tone="steel" sub={"baseline " + baseline.centroid} />
+        <Readout label="In band" value={inBand.current.total ? timeIn.toFixed(0) : "\u2014"} unit="%" tone="plain" sub={"fry " + fryPct.toFixed(0) + "%"} />
+      </div>
+      <div className="border border-neutral-800 rounded-sm p-4">
+        <Eyebrow>Target band</Eyebrow>
+        <p className="text-sm text-neutral-300">
+          <span className="mono text-blue-300">{Math.round(band[0])}\u2013{Math.round(band[1])} Hz</span> \u2014 two to five semitones above your clean floor.
+          That is the efficient speaking zone: low, but with enough headroom that the folds stay in full vibration. Below it you get fry, which reads as tired, not authoritative.
+        </p>
+        <div className="mt-3">
+          {!rec ? <Btn kind="solid" onClick={() => setRec(true)} disabled={!mic.running}>Record a session</Btn>
+                : <Btn kind="danger" onClick={finish}>Finish and save</Btn>}
+        </div>
+      </div>
+      <div className="border border-neutral-800 rounded-sm p-4">
+        <Eyebrow>Read this</Eyebrow>
+        <p className="text-sm text-neutral-300 leading-relaxed">{PASSAGE}</p>
+      </div>
+    </div>
+  );
+}
+
+function Drills({ mic, live, band, baseline, onSession }) {
+  const [active, setActive] = useState(null);
+  const [left, setLeft] = useState(0);
+  const buf = useRef([]), cent = useRef([]);
+
+  useEffect(() => {
+    if (!active) return;
+    const un = mic.subscribe(f => { if (f.hz > 0 && f.clarity > 0.8) { buf.current.push(f.hz); cent.current.push(f.centroid); } });
+    const iv = setInterval(() => setLeft(s => s - 1), 1000);
+    return () => { un(); clearInterval(iv); };
+  }, [active, mic.subscribe]);
+
+  useEffect(() => {
+    if (active && left <= 0) {
+      if (buf.current.length > 30) {
+        onSession({ date:new Date().toISOString(), drill:active.name, median:Math.round(pct(buf.current,50)),
+          centroid:Math.round(pct(cent.current,50)), secs:active.secs });
+      }
+      buf.current = []; cent.current = []; setActive(null);
+    }
+  }, [left, active]);
+
+  if (active) return (
+    <div className="space-y-4">
+      <Trace subscribe={mic.subscribe} running={mic.running} band={active.id === "read" ? band : null} />
+      <div className="grid grid-cols-3 gap-2">
+        <Readout label="Pitch" value={live.hz > 0 ? live.hz.toFixed(0) : "\u2014"} unit="Hz" sub={noteName(live.hz)} />
+        <Readout label="Timbre" value={live.centroid ? Math.round(live.centroid) : "\u2014"} unit="Hz" tone="steel" sub={baseline ? "baseline " + baseline.centroid : ""} />
+        <Readout label="Remaining" value={Math.max(0, left)} unit="s" tone="plain" />
+      </div>
+      <div className="border border-amber-800/50 bg-neutral-900/60 rounded-sm p-4 space-y-2">
+        <div className="mono text-[10px] tracking-[0.22em] uppercase text-amber-400">{active.name}</div>
+        <p className="text-sm text-neutral-300">{active.how}</p>
+        <p className="text-xs text-neutral-500">Watch: {active.watch}</p>
+        {active.passage ? <p className="text-sm text-neutral-300 leading-relaxed border-t border-neutral-800 pt-3">{PASSAGE}</p> : null}
+        <Btn kind="danger" onClick={() => setLeft(0)}>End drill</Btn>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-3">
+      <div className="border border-neutral-800 rounded-sm p-4">
+        <Eyebrow>Order matters</Eyebrow>
+        <p className="text-sm text-neutral-300">Top to bottom, ten minutes a day. Straw first every time \u2014 it is the warm-up that makes the rest safe. Skip the day entirely if your throat is sore or you are sick.</p>
+      </div>
+      {DRILLS.map((x, i) => (
+        <div key={x.id} className="border border-neutral-800 rounded-sm p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-baseline gap-2 flex-wrap">
+              <span className="mono text-xs text-neutral-600">{String(i+1).padStart(2,"0")}</span>
+              <span className="text-neutral-100 font-medium">{x.name}</span>
+              <span className="mono text-xs text-neutral-500">{Math.floor(x.secs/60)}:{String(x.secs%60).padStart(2,"0")}</span>
+            </div>
+            <p className="text-sm text-neutral-400 mt-1">{x.why}</p>
+          </div>
+          <Btn disabled={!mic.running} onClick={() => { buf.current=[]; cent.current=[]; setActive(x); setLeft(x.secs); }}>Run</Btn>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Log({ sessions, baseline }) {
+  if (!sessions.length) return <div className="border border-neutral-800 rounded-sm p-4 text-sm text-neutral-400">Nothing recorded yet. The log is the only part of this that tells you whether any of it is working.</div>;
+
+  const first = sessions[0], last = sessions[sessions.length - 1];
+  const W = 600, H = 140, P = 24;
+  const vals = sessions.map(s => s.median);
+  const cs = sessions.map(s => s.centroid);
+  const lo = Math.min(...vals) - 8, hi = Math.max(...vals) + 8;
+  const clo = Math.min(...cs) - 40, chi = Math.max(...cs) + 40;
+  const x = i => P + (i / Math.max(1, sessions.length - 1)) * (W - 2 * P);
+  const y = (v, a, b) => H - P - ((v - a) / Math.max(1, b - a)) * (H - 2 * P);
+  const path = (arr, a, b) => arr.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v, a, b).toFixed(1)).join(" ");
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-2">
+        <Readout label="Pitch change" value={(semis(last.median, first.median) >= 0 ? "+" : "") + semis(last.median, first.median).toFixed(1)} unit="st" sub={first.median + " \u2192 " + last.median + " Hz"} />
+        <Readout label="Timbre change" value={(last.centroid - first.centroid >= 0 ? "+" : "") + (last.centroid - first.centroid)} unit="Hz" tone="steel" sub="lower = darker" />
+      </div>
+      <div className="border border-neutral-800 rounded-sm p-3">
+        <Eyebrow>Gold: speaking median \u00b7 Blue: timbre</Eyebrow>
+        <svg viewBox={"0 0 " + W + " " + H} className="w-full" style={{ background:"#101318" }}>
+          <path d={path(vals, lo, hi)} fill="none" stroke="#C9A227" strokeWidth="2" />
+          <path d={path(cs, clo, chi)} fill="none" stroke="#3E6FA8" strokeWidth="1.25" />
+          {vals.map((v, i) => <circle key={i} cx={x(i)} cy={y(v, lo, hi)} r="2" fill="#C9A227" />)}
+          <text x="4" y="14" fill="#6B7280" fontSize="10" fontFamily="monospace">{Math.round(hi)} Hz</text>
+          <text x="4" y={H - 4} fill="#6B7280" fontSize="10" fontFamily="monospace">{Math.round(lo)} Hz</text>
+        </svg>
+        <div className="text-[11px] text-neutral-500 mt-2">
+          {baseline ? "Baseline floor " + baseline.floor + " Hz. " : ""}Expect the gold line to move a couple of semitones at most, and to move within the first three weeks or not at all.
+        </div>
+      </div>
+      <div className="border border-neutral-800 rounded-sm divide-y divide-neutral-800">
+        {[...sessions].reverse().slice(0, 12).map((s, i) => (
+          <div key={i} className="px-3 py-2 flex items-center justify-between text-sm">
+            <div>
+              <div className="text-neutral-300">{s.drill || "Speaking session"}</div>
+              <div className="mono text-[11px] text-neutral-500">{new Date(s.date).toLocaleString()}</div>
+            </div>
+            <div className="mono text-xs text-right">
+              <div className="text-amber-300">{s.median} Hz</div>
+              <div className="text-neutral-500">
+                {s.timeIn != null ? s.timeIn + "% in band" : s.secs + "s"}
+                {s.fry != null && s.fry > 12 ? " \u00b7 fry " + s.fry + "%" : ""}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
